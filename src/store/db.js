@@ -110,7 +110,13 @@ function migrateEditableTodos(sql) {
 
 export function openDb(path) {
   const sql = new DatabaseSync(path);
-  sql.exec('PRAGMA journal_mode = WAL');
+  // WAL needs shared memory and breaks on network filesystems (Azure Files/SMB):
+  // set SQLITE_JOURNAL_MODE=DELETE there.
+  const journalMode = String(process.env.SQLITE_JOURNAL_MODE || 'WAL').toUpperCase();
+  if (!['WAL', 'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'OFF'].includes(journalMode)) {
+    throw new Error(`Invalid SQLITE_JOURNAL_MODE: ${journalMode}`);
+  }
+  sql.exec(`PRAGMA journal_mode = ${journalMode}`);
   // Wait up to 5s for a held write lock instead of failing instantly with
   // SQLITE_BUSY ("database is locked"). WAL gives many readers + one writer;
   // this covers brief writer/writer or writer/checkpoint overlap (e.g. the web

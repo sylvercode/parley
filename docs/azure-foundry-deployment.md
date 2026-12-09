@@ -1,32 +1,41 @@
-# Déployer Parley sur Azure + Microsoft Foundry (au plus bas coût)
+# Déployer Parley sur Azure Container Apps + Microsoft Foundry (au plus bas coût)
 
-Architecture minimale :
+Architecture :
 
-- **Une petite VM Linux** qui fait tourner uniquement le conteneur du bot (sans le sidecar Whisper local).
-- **Une ressource Azure OpenAI (Foundry)** pour la transcription (STT) et le résumé, facturée à l'usage.
+- **Image Docker** construite par GitHub Actions et publiée sur **GHCR** (`ghcr.io/sylvercode/parley`).
+- **Azure Container Apps** (plan Consumption) exécute le conteneur du bot, sans VM à gérer.
+- **Azure Files** stocke `/data` (base SQLite + audio des réunions).
+- **Azure OpenAI (Foundry)** assure la transcription et le résumé, facturé à l'usage.
 
-> Les prix ci-dessous sont des ordres de grandeur, à vérifier sur la [calculatrice Azure](https://azure.microsoft.com/pricing/calculator/). Ils varient selon la région et évoluent.
+> Les prix sont des ordres de grandeur, à vérifier sur la [calculatrice Azure](https://azure.microsoft.com/pricing/calculator/).
 
 ## Estimation des coûts
 
 | Poste | Choix économique | Coût approximatif |
 |---|---|---|
-| VM (bot toujours connecté) | `Standard_B2ats_v2` (2 vCPU, 1 Go) | ~7–9 $/mois |
-| Disque | Standard SSD 30 Go | ~2–3 $/mois |
-| IP publique | Standard statique (ou aucune, voir plus bas) | ~3–4 $/mois |
-| Transcription | `gpt-4o-mini-transcribe` | ~0,003 $/min audio |
+| Container Apps | 0,25 vCPU / 0,5 Go, 1 réplica permanent | ~3–8 $/mois (une partie couverte par le quota gratuit mensuel) |
+| Azure Files | Standard LRS, 1–5 Go | < 1 $/mois |
+| Transcription | `gpt-4o-mini-transcribe` | ~0,003 $/min d'audio |
 | Résumé | `gpt-4o-mini` | quelques centimes par réunion |
 
-Le bot reste connecté à Discord en permanence : une VM (ou un conteneur toujours actif) est nécessaire. Le « scale to zero » ne convient pas.
-
-La transcription est facturée **par piste** : une réunion d'1 h à 4 personnes représente environ 4 h d'audio, mais le silence est généralement court. Compte plutôt ~0,50–0,75 $ par heure de réunion à 4.
+Le bot doit rester connecté à Discord : `min-replicas 1` est obligatoire (pas de « scale to zero »), et `max-replicas 1` aussi, car deux instances corrompraient la base. La transcription est facturée **par piste** : une heure à 4 personnes coûte environ 0,50–0,75 $.
 
 ## 1. Prérequis
 
-- Un abonnement Azure et [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) (`az login`).
-- Une application Discord (portail développeur) avec son **token** et son **client ID**. Le bot a besoin des permissions Voir les salons, Se connecter, Parler et Envoyer des messages. Pour inviter le bot, utilise la procédure du README de Parley.
+- Un abonnement Azure et [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) (`az login`, puis `az extension add -n containerapp`).
+- Une application Discord (token et client ID). Invite le bot avec la procédure du README de Parley.
 
-## 2. Créer la ressource Azure OpenAI et les déploiements
+## 2. Publier l'image sur GHCR
+
+Le fork contient le workflow `.github/workflows/publish-image.yml`. Il construit l'image à chaque push sur `master` ou `azure-foundry-support`, avec le `GITHUB_TOKEN` intégré (aucun secret à configurer).
+
+1. Lance-le (push, ou **Actions → Publish image → Run workflow**).
+2. Le package apparaît dans `https://github.com/users/sylvercode/packages/container/package/parley`.
+3. **Choisis la visibilité** :
+   - *Public* : aucun identifiant à fournir à Azure (le plus simple ; l'image ne contient aucun secret).
+   - *Privé* : crée un jeton (PAT classic) avec uniquement `read:packages` et fournis-le à Azure (étape 5).
+
+## 3. Créer la ressource Azure OpenAI et les déploiements
 
 ```bash
 RG=parley-rg
@@ -39,11 +48,12 @@ az cognitiveservices account create \
   -n $AOAI -g $RG -l $LOC \
   --kind OpenAI --sku S0 --custom-domain $AOAI
 
-# Liste des modèles disponibles dans la région, avec leurs versions
-az cognitiveservices model list -l $LOC --query "[?model.name=='gpt-4o-mini-transcribe' || model.name=='gpt-4o-mini' || model.name=='whisper'].{n:model.name,v:model.version}" -o table
+# Modèles et versions disponibles dans la région
+az cognitiveservices model list -l $LOC \
+  --query "[?model.name=='gpt-4o-mini-transcribe' || model.name=='gpt-4o-mini' || model.name=='whisper'].{n:model.name,v:model.version}" -o table
 ```
 
-Crée les déploiements en **donnant aux déploiements le même nom que le modèle**. Parley propose ces noms dans son menu, et l'endpoint v1 utilise le nom du déploiement comme nom de modèle.
+Donne aux déploiements **le même nom que le modèle** : le menu `stt_model` de Parley est une liste fixe, et l'endpoint v1 utilise le nom du déploiement comme nom de modèle.
 
 ```bash
 az cognitiveservices account deployment create -n $AOAI -g $RG \
@@ -55,96 +65,123 @@ az cognitiveservices account deployment create -n $AOAI -g $RG \
   --deployment-name gpt-4o-mini \
   --model-name gpt-4o-mini --model-version "<version>" --model-format OpenAI \
   --sku-name GlobalStandard --sku-capacity 10
+
+AOAI_ENDPOINT=$(az cognitiveservices account show -n $AOAI -g $RG --query properties.endpoint -o tsv)
+AOAI_KEY=$(az cognitiveservices account keys list -n $AOAI -g $RG --query key1 -o tsv)
 ```
 
-- `GlobalStandard` = paiement à l'usage, sans engagement. Garde une capacité faible : cela plafonne le débit, donc aussi la dépense.
-- `whisper-1` est la seule option qui renvoie des **timestamps par mot** (meilleur ordre des interventions). Les modèles `gpt-4o-*-transcribe` renvoient uniquement du texte, et Parley se rabat sur la durée audio. Whisper n'est disponible que dans certaines régions.
+- `GlobalStandard` = paiement à l'usage. Une capacité faible plafonne le débit, donc la dépense.
+- Seul `whisper-1` renvoie des **timestamps par mot** ; les modèles `gpt-4o-*-transcribe` renvoient uniquement du texte (Parley utilise alors la durée audio). Whisper n'existe que dans certaines régions.
+- **Budget** : dans le portail, *Cost Management → Budgets*, crée une alerte mensuelle (par exemple 10 $).
 
-Récupère l'endpoint et la clé :
+## 4. Créer le stockage Azure Files et l'environnement Container Apps
 
 ```bash
-az cognitiveservices account show -n $AOAI -g $RG --query properties.endpoint -o tsv
-az cognitiveservices account keys list -n $AOAI -g $RG --query key1 -o tsv
+SA=parleysa$RANDOM
+ENV=parley-env
+
+az storage account create -n $SA -g $RG -l $LOC --sku Standard_LRS --kind StorageV2
+SA_KEY=$(az storage account keys list -n $SA -g $RG --query '[0].value' -o tsv)
+az storage share-rm create --storage-account $SA -n parley-data --quota 5
+
+az containerapp env create -n $ENV -g $RG -l $LOC
+
+az containerapp env storage set -n $ENV -g $RG \
+  --storage-name parleydata --storage-type AzureFile \
+  --azure-file-account-name $SA --azure-file-account-key $SA_KEY \
+  --azure-file-share-name parley-data --access-mode ReadWrite
 ```
 
-### Limiter les dépenses
+### Pourquoi `SQLITE_JOURNAL_MODE=DELETE`
 
-- Dans le portail Azure : **Cost Management → Budgets**, crée un budget mensuel avec alerte (par exemple 10 $).
-- Garde les capacités de déploiement basses (étape précédente).
+SQLite est en mode WAL par défaut, ce qui ne fonctionne pas de façon fiable sur un partage SMB comme Azure Files. Le fork ajoute la variable `SQLITE_JOURNAL_MODE` : on la règle sur `DELETE` ici, et on monte le partage avec l'option `nobrl` (désactive les verrous d'octets SMB, nécessaire pour SQLite).
 
-## 3. Créer la VM
+## 5. Déployer le conteneur
+
+Crée `app.yaml` (remplace les valeurs entre chevrons) :
+
+```yaml
+properties:
+  environmentId: /subscriptions/<SUB_ID>/resourceGroups/parley-rg/providers/Microsoft.App/managedEnvironments/parley-env
+  configuration:
+    activeRevisionsMode: Single
+    secrets:
+      - name: discord-token
+        value: "<DISCORD_TOKEN>"
+      - name: openai-key
+        value: "<AOAI_KEY>"
+      # Image GHCR privée uniquement :
+      - name: ghcr-pat
+        value: "<PAT read:packages>"
+    # Image GHCR privée uniquement (supprime ce bloc si le package est public) :
+    registries:
+      - server: ghcr.io
+        username: sylvercode
+        passwordSecretRef: ghcr-pat
+    ingress:
+      external: true
+      targetPort: 3000
+      transport: auto
+      ipSecurityRestrictions:
+        - name: moi
+          action: Allow
+          ipAddressRange: "<TON_IP>/32"
+  template:
+    containers:
+      - name: parley
+        image: ghcr.io/sylvercode/parley:azure-foundry-support
+        resources:
+          cpu: 0.25
+          memory: 0.5Gi
+        env:
+          - name: DISCORD_TOKEN
+            secretRef: discord-token
+          - name: DISCORD_CLIENT_ID
+            value: "<DISCORD_CLIENT_ID>"
+          - name: OPENAI_BASE_URL
+            value: "<AOAI_ENDPOINT>openai/v1"
+          - name: OPENAI_API_KEY
+            secretRef: openai-key
+          - name: SQLITE_JOURNAL_MODE
+            value: DELETE
+          - name: WEB_UI_HOST
+            value: 0.0.0.0
+        volumeMounts:
+          - volumeName: data
+            mountPath: /data
+    scale:
+      minReplicas: 1
+      maxReplicas: 1
+    volumes:
+      - name: data
+        storageType: AzureFile
+        storageName: parleydata
+        mountOptions: dir_mode=0777,file_mode=0777,uid=1000,gid=1000,nobrl
+```
+
+`<AOAI_ENDPOINT>` se termine déjà par `/` : l'URL finale ressemble à `https://<ressource>.openai.azure.com/openai/v1`.
 
 ```bash
-az vm create -g $RG -n parley-vm \
-  --image Ubuntu2404 --size Standard_B2ats_v2 \
-  --admin-username azureuser --generate-ssh-keys \
-  --public-ip-sku Standard --os-disk-size-gb 30 --storage-sku StandardSSD_LRS
-
-# Le bot n'a besoin d'aucun port entrant (il se connecte à Discord en sortie).
-# Par défaut, seul SSH (22) est ouvert : restreins-le à ton IP.
-az network nsg rule update -g $RG --nsg-name parley-vmNSG -n default-allow-ssh \
-  --source-address-prefixes "$(curl -s ifconfig.me)/32"
-
+az containerapp create -n parley -g $RG --yaml app.yaml
+az containerapp logs show -n parley -g $RG --follow
 ```
 
-Si tu n'utilises pas le bot pendant un moment, `az vm deallocate -g $RG -n parley-vm` arrête la facturation de la VM (le disque reste facturé).
-
-## 4. Installer Docker et Parley sur la VM
-
-```bash
-ssh azureuser@<IP_PUBLIQUE>
-
-# 1 Go de RAM est juste pour construire l'image : ajoute du swap.
-sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
-sudo mkswap /swapfile && sudo swapon /swapfile
-echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-
-curl -fsSL https://get.docker.com | sudo sh
-sudo usermod -aG docker azureuser && newgrp docker
-
-git clone -b azure-foundry-support https://github.com/sylvercode/parley.git
-cd parley
-docker build -t parley .
-```
-
-Crée `~/parley.env` (permissions `600`) :
-
-```ini
-DISCORD_TOKEN=...
-DISCORD_CLIENT_ID=...
-
-# Azure OpenAI / Foundry via l'endpoint v1 (aucune autre variable nécessaire)
-OPENAI_BASE_URL=https://<ressource>.openai.azure.com/openai/v1
-OPENAI_API_KEY=<clé>
-```
-
-```bash
-chmod 600 ~/parley.env
-docker volume create parley-data
-docker run -d --name parley --restart unless-stopped \
-  --env-file ~/parley.env \
-  -v parley-data:/data \
-  -p 127.0.0.1:3000:3000 \
-  -e WEB_UI_HOST=0.0.0.0 \
-  parley
-docker logs -f parley
-```
-
-On lance `docker run` seul, sans `docker compose` : le sidecar Whisper local (CPU/mémoire élevés) est inutile avec la transcription cloud.
+Le fichier `app.yaml` contient des secrets : **ne le commite pas** (supprime-le après le déploiement ou garde-le hors du dépôt).
 
 ### Variante : endpoint Azure « classique »
 
-Si tu préfères l'endpoint par déploiement :
-
-```ini
-OPENAI_BASE_URL=https://<ressource>.openai.azure.com/openai/deployments/<déploiement>
-OPENAI_AUTH_HEADER=api-key
-OPENAI_API_VERSION=2024-10-21
+```yaml
+- name: OPENAI_BASE_URL
+  value: "<AOAI_ENDPOINT>openai/deployments/<déploiement>"
+- name: OPENAI_AUTH_HEADER
+  value: api-key
+- name: OPENAI_API_VERSION
+  value: "2024-10-21"
 ```
 
-L'URL ne contient qu'un déploiement : transcription et résumé ne peuvent alors pas utiliser des modèles différents. Préfère l'endpoint v1.
+L'URL ne contient qu'un déploiement (transcription et résumé ne peuvent plus utiliser des modèles différents). Préfère l'endpoint v1.
 
-## 5. Configurer Parley
+## 6. Configurer Parley
 
 Dans Discord, sur ton serveur :
 
@@ -155,34 +192,32 @@ Dans Discord, sur ton serveur :
 /setup notes_channel:#ton-canal
 ```
 
-Le menu `stt_model` est une liste fixe : c'est pourquoi les déploiements portent le nom du modèle. Pour le prompt de résumé personnalisé (contexte, jargon, consignes), utilise les paramètres du tableau de bord (section 6) ; conserve le format JSON du prompt par défaut.
-
 Utilisation : `/join` dans un salon vocal, puis `/leave` pour arrêter, transcrire et publier les notes. `/summary` et `/post` réaffichent les notes.
 
-## 6. Accéder au tableau de bord web
+Le prompt de résumé personnalisé (contexte, jargon, consignes) se règle dans le tableau de bord ; conserve le format JSON du prompt par défaut.
 
-Le tableau de bord n'est pas exposé sur Internet. Passe par un tunnel SSH :
+## 7. Tableau de bord web
+
+L'URL se trouve avec :
 
 ```bash
-ssh -L 3000:127.0.0.1:3000 azureuser@<IP_PUBLIQUE>
-# puis ouvre http://localhost:3000
+az containerapp show -n parley -g $RG --query properties.configuration.ingress.fqdn -o tsv
 ```
 
-Au premier lancement, crée le compte administrateur.
+- Le premier visiteur crée le compte administrateur : l'accès est donc restreint à ton IP par `ipSecurityRestrictions` (si ton IP change : `az containerapp ingress access-restriction set -n parley -g $RG --rule-name moi --ip-address <IP>/32 --action Allow`).
+- Si tu n'en as pas besoin, désactive l'ingress : `az containerapp ingress disable -n parley -g $RG`.
 
-## 7. Maintenance
+## 8. Maintenance
 
-- **Mise à jour** : `cd ~/parley && git pull && docker build -t parley . && docker rm -f parley` puis relance la commande `docker run`.
-- **Sauvegarde** : le volume `parley-data` contient la base SQLite et l'audio des réunions. Un snapshot du disque suffit.
-- **Mises à jour système** : `sudo apt update && sudo apt upgrade` régulièrement.
+- **Mise à jour** : un nouveau push construit une nouvelle image. Pour la déployer : `az containerapp update -n parley -g $RG --image ghcr.io/sylvercode/parley:azure-foundry-support` (utilise un tag `sha-…` pour forcer une nouvelle révision).
+- **Sauvegarde** : snapshot du partage Azure Files (`az storage share snapshot` ou *Backup* du portail).
 - **Tout supprimer** : `az group delete -n parley-rg`.
 
-## Alternatives
+## Limites à connaître
 
-- **Azure Container Apps** : plus simple à exploiter, mais le bot doit rester actif en permanence (réplica minimum = 1) et SQLite s'accommode mal d'Azure Files (verrouillage SMB). Le coût n'est pas plus bas que la VM.
-- **Tout en local** : avec le sidecar faster-whisper, la transcription est gratuite, mais il faut une machine plus puissante (idéalement avec GPU).
-- **Crédit gratuit** : un nouveau compte Azure inclut un crédit d'essai et quelques services gratuits pendant 12 mois (dont une VM B1s). Vérifie les conditions actuelles.
+- Azure Files (SMB) est plus lent qu'un disque local : suffisant pour ce bot (écritures peu fréquentes), mais garde une seule instance.
+- **App Service for Containers** convient aussi, mais le plan B1 (~13 $/mois) coûte plus cher que Container Apps et n'a pas de quota gratuit.
 
 ## Confidentialité
 
-Informe les participants de l'enregistrement. L'audio est envoyé à ta ressource Azure OpenAI : choisis la région en fonction de tes contraintes de résidence des données (par exemple une région Data Zone UE avec un déploiement `DataZoneStandard`).
+Informe les participants de l'enregistrement. L'audio est envoyé à ta ressource Azure OpenAI : choisis la région selon tes contraintes de résidence des données (par exemple une région UE avec un déploiement `DataZoneStandard`).
