@@ -10,6 +10,7 @@
 // A dead endpoint, missing key or timeout degrades to CURATED_MODELS rather
 // than showing an empty picker; the model field stays free text either way.
 
+import { withOpenAIAuth } from '../openai-auth.js';
 import { config as envConfig } from '../../config/env.js';
 
 // The model a provider gets when it's selected without naming one. Single
@@ -146,7 +147,7 @@ async function fetchOpenAICompatible({ baseUrl, apiKey, fetchImpl, timeoutMs }) 
 async function fetchOpenAI({ env, fetchImpl, timeoutMs }) {
   if (!env.openai?.apiKey) throw new Error('OPENAI_API_KEY is not set');
   const ids = await fetchOpenAICompatible({
-    baseUrl: env.openai.baseUrl, apiKey: env.openai.apiKey, fetchImpl, timeoutMs,
+    baseUrl: env.openai.baseUrl, apiKey: env.openai.apiKey, fetchImpl: withOpenAIAuth(fetchImpl, env.openai), timeoutMs,
   });
   const chat = ids.filter((id) => OPENAI_TEXT.test(id) && !OPENAI_NON_TEXT.test(id));
   // OPENAI_BASE_URL often points at a compatible gateway (LM Studio, vLLM, a

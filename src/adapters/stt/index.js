@@ -1,6 +1,7 @@
 import { config as envConfig } from '../../config/env.js';
 import { createSidecarSTT } from './sidecar.js';
 import { createOpenAICompatibleSTT } from './openai-compatible.js';
+import { withOpenAIAuth } from '../openai-auth.js';
 
 // Pluggable speech-to-text, mirroring the summarizer adapter layout. Every
 // provider resolves to a uniform `transcribe(filePath, { model, language })`
@@ -41,7 +42,7 @@ export function getSTT(cfg = {}, env = envConfig, deps = {}) {
     case 'sidecar':
       return createSidecarSTT({ baseUrl: env.sttUrl }, deps);
     case 'openai':
-      return createOpenAICompatibleSTT({ baseUrl: env.openai?.baseUrl, apiKey: env.openai?.apiKey, label: 'OpenAI STT' }, deps);
+      return createOpenAICompatibleSTT({ baseUrl: env.openai?.baseUrl, apiKey: env.openai?.apiKey, label: 'OpenAI STT' }, { ...deps, fetchImpl: withOpenAIAuth(deps.fetchImpl || fetch, env.openai) });
     default:
       throw new Error(`Unknown STT provider: ${provider}`);
   }

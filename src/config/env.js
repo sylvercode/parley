@@ -35,7 +35,7 @@ export const config = {
   discordClientId: process.env.DISCORD_CLIENT_ID,
   sttUrl: process.env.STT_URL || 'http://127.0.0.1:8000',
   gemini: { apiKey: process.env.GEMINI_API_KEY },
-  openai: { apiKey: process.env.OPENAI_API_KEY, baseUrl: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1' },
+  openai: { apiKey: process.env.OPENAI_API_KEY, baseUrl: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1', authHeader: process.env.OPENAI_AUTH_HEADER, apiVersion: process.env.OPENAI_API_VERSION },
   opencode: { apiKey: process.env.OPENCODE_API_KEY, baseUrl: process.env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1' },
   openrouter: { apiKey: process.env.OPENROUTER_API_KEY, baseUrl: process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1' },
   ollama: { url: process.env.OLLAMA_URL || 'http://127.0.0.1:11434' },
