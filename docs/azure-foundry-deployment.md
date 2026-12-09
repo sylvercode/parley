@@ -14,11 +14,12 @@ Architecture :
 | Poste | Choix économique | Coût approximatif |
 |---|---|---|
 | Container Apps | 0,25 vCPU / 0,5 Go, 1 réplica permanent | ~3–8 $/mois (une partie couverte par le quota gratuit mensuel) |
+| Container Apps, à la demande | même taille, ~20 h/mois | ~0 $ (couvert par le quota gratuit) |
 | Azure Files | Standard LRS, 1–5 Go | < 1 $/mois |
 | Transcription | `gpt-4o-mini-transcribe` | ~0,003 $/min d'audio |
 | Résumé | `gpt-4o-mini` | quelques centimes par réunion |
 
-Le bot doit rester connecté à Discord : `min-replicas 1` est obligatoire (pas de « scale to zero »), et `max-replicas 1` aussi, car deux instances corrompraient la base. La transcription est facturée **par piste** : une heure à 4 personnes coûte environ 0,50–0,75 $.
+Pour un bot allumé en permanence, `min-replicas 1` est obligatoire. Pour un usage ponctuel (~20 h/mois), tu peux le passer à 0 entre les réunions : le bot apparaît alors hors ligne dans Discord et le coût de calcul tombe presque à zéro (voir section 9). Dans tous les cas `max-replicas` reste à 1, car deux instances corrompraient la base. La transcription est facturée **par piste** : une heure à 4 personnes coûte environ 0,50–0,75 $.
 
 ## 1. Prérequis
 
@@ -150,7 +151,7 @@ properties:
           - volumeName: data
             mountPath: /data
     scale:
-      minReplicas: 1
+      minReplicas: 0   # 1 = toujours en ligne ; voir la section 9 pour le démarrage à la demande
       maxReplicas: 1
     volumes:
       - name: data
@@ -212,6 +213,25 @@ az containerapp show -n parley -g $RG --query properties.configuration.ingress.f
 - **Mise à jour** : un nouveau push construit une nouvelle image. Pour la déployer : `az containerapp update -n parley -g $RG --image ghcr.io/sylvercode/parley:azure-foundry-support` (utilise un tag `sha-…` pour forcer une nouvelle révision).
 - **Sauvegarde** : snapshot du partage Azure Files (`az storage share snapshot` ou *Backup* du portail).
 - **Tout supprimer** : `az group delete -n parley-rg`.
+
+## 9. Démarrage à la demande (bot hors ligne entre les réunions)
+
+Comme avec un backend local : bot arrêté = hors ligne dans Discord, bot démarré = en ligne. Avec `minReplicas: 0`, l'app ne tourne pas tant que tu ne la démarres pas. Pour ~20 h/mois, le calcul reste dans le quota gratuit ; il ne reste que le stockage et l'usage Azure OpenAI.
+
+```bash
+# start-parley.sh
+az containerapp update -n parley -g parley-rg --min-replicas 1 --max-replicas 1
+
+# stop-parley.sh
+az containerapp update -n parley -g parley-rg --min-replicas 0 --max-replicas 1
+```
+
+- Le bot apparaît en ligne une à deux minutes après le démarrage.
+- **Arrête-le seulement après la fin de la transcription et la publication des notes** (après `/leave`). Un arrêt en cours de traitement perd la réunion en cours.
+- Après `--min-replicas 0`, Container Apps retire le réplica au bout de quelques minutes d'inactivité, pas instantanément. Pour un arrêt immédiat, désactive la révision :
+  `az containerapp revision deactivate -n parley -g parley-rg --revision <nom>` (réactive-la avec `revision activate`). Le nom s'obtient avec `az containerapp revision list -n parley -g parley-rg -o table`.
+- Hors ligne, les commandes `/setup`, `/summary` et le tableau de bord sont indisponibles. Une visite du tableau de bord réveille l'app, mais elle se rendort vite et le bot ne se reconnecte pas à Discord de façon durable : utilise le script de démarrage.
+- Les données (SQLite et audio) restent sur Azure Files entre les arrêts.
 
 ## Limites à connaître
 
